@@ -76,6 +76,23 @@ class AreaBreakdown:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class BatchAreaResult:
+    """一批补录的渐进核算结果。
+
+    ``progress[k]`` 是“原有有效单 + 本批按入队顺序的前 k+1 张获准单”
+    生效后的三块面积；``active_order_counts[k]`` 是同一时刻的有效单数。
+    最后一个元素即本批提交后的最终汇总。
+    """
+
+    progress: tuple[AreaBreakdown, ...]
+    active_order_counts: tuple[int, ...]
+
+    @property
+    def final(self) -> AreaBreakdown:
+        return self.progress[-1]
+
+
 def validate_rectangle(length_mm: int, width_mm: int, rect: Rectangle) -> None:
     """校验矩形是板内的非退化整数矩形；非法时抛 :class:`AccountingError`。"""
     if (
@@ -163,3 +180,114 @@ def compute_areas(
             f"{length_mm * width_mm}"
         )
     return breakdown
+
+
+def compute_batch_areas(
+    length_mm: int,
+    width_mm: int,
+    base_orders: Sequence[InspectionAreaInput],
+    new_orders: Sequence[InspectionAreaInput],
+    base_active_count: int,
+) -> BatchAreaResult:
+    """一批补录只算一遍原有有效单覆盖，并给出按入队顺序的渐进面积。
+
+    规则与 :func:`compute_areas` 完全一致（仍有效单中序号最大者胜），
+    只是为同板合批做了两处复用：
+
+    1. 坐标压缩网格只建一次（边界同时取板界、原有有效单与本批新单的矩形）。
+    2. 每个原子格上**原有有效单的覆盖只扫描一遍**，得到基准 winner；本批
+       新单按入队顺序依次“叠加”，每个前缀只需在基准 winner 与已入队新单
+       之间比较序号，不再重复扫描原有有效单。
+
+    返回的 ``progress[k]`` 表示算到本批第 k 张获准单（含）时的三块面积，
+    供每张获准单的回执使用；最后一个元素即整批提交后的最终汇总。
+    ``new_orders`` 为空时返回仅含基准状态的单元素结果。
+    """
+    if length_mm <= 0 or width_mm <= 0:
+        raise AccountingError("钢板长宽必须为正整数")
+
+    x_coords: set[int] = {0, length_mm}
+    y_coords: set[int] = {0, width_mm}
+    for order in list(base_orders) + list(new_orders):
+        validate_rectangle(length_mm, width_mm, order.rect)
+        if order.verdict not in VALID_VERDICTS:
+            raise AccountingError(f"未知结论 {order.verdict!r}，应为 {VALID_VERDICTS}")
+        x_coords.add(order.rect.x1)
+        x_coords.add(order.rect.x2)
+        y_coords.add(order.rect.y1)
+        y_coords.add(order.rect.y2)
+
+    xs = sorted(x_coords)
+    ys = sorted(y_coords)
+
+    # 每个原子格记录：坐标、当前 winner、格面积。基准 winner 只算这一遍，
+    # 后续本批新单逐张叠加时只与格上当前 winner 比较，不再回扫原有有效单。
+    cells: list[dict[str, object]] = []
+    buckets = [0, 0, 0]  # pass / repaint / uninspected
+
+    for i in range(len(xs) - 1):
+        xa, xb = xs[i], xs[i + 1]
+        dx = xb - xa
+        if dx <= 0:
+            continue
+        for j in range(len(ys) - 1):
+            ya, yb = ys[j], ys[j + 1]
+            dy = yb - ya
+            if dy <= 0:
+                continue
+            cell_area = dx * dy
+
+            # —— 全批唯一一遍“原有有效单覆盖”扫描 ——
+            winner: InspectionAreaInput | None = None
+            for order in base_orders:
+                if order.rect.covers_cell(xa, xb, ya, yb):
+                    if winner is None or order.seq > winner.seq:
+                        winner = order
+
+            bucket = 2 if winner is None else (0 if winner.verdict == VERDICT_PASS else 1)
+            buckets[bucket] += cell_area
+            cells.append({
+                "xa": xa, "xb": xb, "ya": ya, "yb": yb,
+                "area": cell_area, "winner": winner,
+            })
+
+    def snapshot() -> AreaBreakdown:
+        breakdown = AreaBreakdown(buckets[0], buckets[1], buckets[2])
+        if breakdown.total_area_mm2 != length_mm * width_mm:
+            raise AccountingError(
+                f"核算面积不平：合计 {breakdown.total_area_mm2} != 板面积 "
+                f"{length_mm * width_mm}"
+            )
+        return breakdown
+
+    if not new_orders:
+        return BatchAreaResult((snapshot(),), (base_active_count,))
+
+    progress: list[AreaBreakdown] = []
+    active_counts: list[int] = []
+    active_count = base_active_count
+
+    # 本批新单按入队顺序逐张叠加；每张单只与各格当前 winner 比较一次。
+    for order in new_orders:
+        active_count += 1
+        for cell in cells:
+            current = cell["winner"]  # type: InspectionAreaInput | None
+            if current is not None and order.seq <= current.seq:
+                continue
+            if not order.rect.covers_cell(
+                cell["xa"], cell["xb"], cell["ya"], cell["yb"]
+            ):
+                continue
+            old_bucket = 2 if current is None else (
+                0 if current.verdict == VERDICT_PASS else 1
+            )
+            new_bucket = 0 if order.verdict == VERDICT_PASS else 1
+            if new_bucket != old_bucket:
+                buckets[old_bucket] -= cell["area"]
+                buckets[new_bucket] += cell["area"]
+            cell["winner"] = order
+        progress.append(snapshot())
+        active_counts.append(active_count)
+
+    return BatchAreaResult(tuple(progress), tuple(active_counts))
+

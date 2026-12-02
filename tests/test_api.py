@@ -192,7 +192,7 @@ def test_recalculate_endpoint(client):
 
 
 def test_accounting_failure_rolls_back_everything(client):
-    """核算抛错时：检验单插入与面积更新一起回滚，沿用原数据。"""
+    """核算抛错时：整批检验单插入与面积更新一起回滚，沿用原数据。"""
     from unittest.mock import patch
 
     register_plate(client)
@@ -201,8 +201,8 @@ def test_accounting_failure_rolls_back_everything(client):
     def boom(*args, **kwargs):
         raise accounting.AccountingError("注入的核算故障")
 
-    # 补录路径：核算失败 -> 500，事务回滚。
-    with patch.object(accounting, "compute_areas", side_effect=boom):
+    # 补录路径（同板合批，单笔成批）：核算失败 -> 500，整批事务回滚。
+    with patch.object(accounting, "compute_batch_areas", side_effect=boom):
         r = client.post(f"/plates/{PLATE}/inspections", json={
             "seq": 1, "x1": 0, "y1": 0, "x2": 100, "y2": 100, "verdict": "repaint"})
     assert r.status_code == 500
@@ -218,7 +218,8 @@ def test_accounting_failure_rolls_back_everything(client):
         "seq": 1, "x1": 0, "y1": 0, "x2": 100, "y2": 100, "verdict": "repaint"})
     assert r.status_code == 201, r.text
 
-    # 撤单路径核算失败同样回滚：撤单未生效，面积仍是 10000 返涂。
+    # 撤单路径仍走 compute_areas：核算失败同样回滚，撤单未生效，
+    # 面积仍是 10000 返涂。
     with patch.object(accounting, "compute_areas", side_effect=boom):
         r = client.post(f"/plates/{PLATE}/inspections/1/cancel")
     assert r.status_code == 500

@@ -19,6 +19,16 @@ def db_path(tmp_path, monkeypatch) -> str:
     return str(path)
 
 
+@pytest.fixture(autouse=True)
+def _reset_batcher():
+    """每个用例前后清空进程内合批协调器，避免板级队列跨用例泄漏。"""
+    from app import service
+
+    service.reset_batch_coordinator()
+    yield
+    service.reset_batch_coordinator()
+
+
 @pytest.fixture
 def client(db_path):
     from fastapi.testclient import TestClient

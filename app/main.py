@@ -36,7 +36,9 @@ app = FastAPI(
         "按板号登记钢板长宽；补录板内唯一序号的矩形检验单（整数毫米坐标，"
         "结论 pass=合格 / repaint=返涂）或撤单。重叠区域采用仍有效且序号"
         "最大的检验单（与到达顺序无关）。按板号读取已核算的合格 / 返涂 / "
-        "未检面积。检验单与面积在同一 SQLite 事务内生效，核算失败整体回滚。"
+        "未检面积。同板补录自动合批：无积压单笔直处理，等待中的补录并入"
+        "下一批，每批只算一遍原有有效单覆盖；检验单与面积在同一 SQLite "
+        "事务内生效，核算或写入失败整批回滚。"
     ),
 )
 
@@ -93,6 +95,7 @@ def root() -> dict:
             "POST /plates/{plate_no}/inspections",
             "GET  /plates/{plate_no}/inspections",
             "GET  /plates/{plate_no}/inspections/{seq}",
+            "GET  /plates/{plate_no}/batch-stats",
             "POST /plates/{plate_no}/inspections/{seq}/cancel",
             "DELETE /plates/{plate_no}/inspections/{seq}",
         ],
@@ -181,6 +184,25 @@ def list_inspections(
 )
 def get_inspection(plate_no: str, seq: int) -> dict:
     return service.get_inspection(plate_no, seq)
+
+
+@api_router.get(
+    "/plates/{plate_no}/batch-stats",
+    tags=["inspections"],
+)
+def get_batch_stats(plate_no: str) -> dict:
+    """只读的同板合批计数（演示/排障用，不改变任何既有响应格式）。
+
+    字段：累计提交数、批次数、单笔批/合批次数、最大批量、获准/退回/整批
+    失败计数。该板从未有补录时各计数为 0。
+    """
+    stats = service.batch_stats(plate_no) or {}
+    zero = {
+        "submitted": 0, "batches": 0, "single_batches": 0,
+        "coalesced_batches": 0, "max_batch_size": 0,
+        "accepted": 0, "rejected": 0, "batch_failures": 0,
+    }
+    return {"plate_no": plate_no, **zero, **stats}
 
 
 @api_router.post(

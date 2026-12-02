@@ -43,6 +43,20 @@ services:
       API_BASE_URL: http://api:8000
     command: ["python", "scripts/demo_api.py"]
 
+  # 同板合批专项演示：docker compose run --rm demo-batch
+  demo-batch:
+    image: coating-accounting-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_BASE_URL: http://api:8000
+    command: ["python", "scripts/demo_batch.py"]
+
 volumes:
   coating-data:
     name: coating-accounting-data
